@@ -276,16 +276,15 @@ pub fn launch_with(
     backend: &Backend,
     preset: &ResolvedPreset,
 ) -> Result<ServerHandle, String> {
-    // Check compatibility: can this backend serve this local model file?
-    if !backend.can_serve_local(&model.format) {
-        let reason = backend
-            .local_serve_reason()
-            .unwrap_or("incompatible format");
+    // File backends launch a real path. Registry placeholders such as
+    // `ollama:<name>` are not files, so llama-server and KoboldCpp must not
+    // be started against them.
+    if !backend.can_serve(model) {
         return Err(format!(
-            "{} cannot serve local {} files: {}",
+            "{} cannot serve {}: {}",
             backend.label(),
-            model.format,
-            reason
+            model.name,
+            backend.explain_cannot_serve(model)
         ));
     }
 
@@ -376,19 +375,25 @@ fn launch_llama_server(
     Ok(make_handle(Backend::LlamaServer, model, preset, child))
 }
 
-fn launch_mlx(model: &DiscoveredModel, preset: &ResolvedPreset) -> Result<ServerHandle, String> {
+fn mlx_command(model: &DiscoveredModel, preset: &ResolvedPreset) -> Command {
     let mut cmd = command_for("python3");
     cmd.arg("-m")
         .arg("mlx_lm.server")
         .arg("--model")
         .arg(&model.path)
+        .arg("--host")
+        .arg(&preset.host)
         .arg("--port")
         .arg(preset.port.to_string());
 
     for arg in &preset.extra_args {
         cmd.arg(arg);
     }
+    cmd
+}
 
+fn launch_mlx(model: &DiscoveredModel, preset: &ResolvedPreset) -> Result<ServerHandle, String> {
+    let mut cmd = mlx_command(model, preset);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let child = cmd
@@ -606,6 +611,43 @@ mod tests {
     }
 
     #[test]
+    fn mlx_command_passes_host_and_port() {
+        let model = DiscoveredModel {
+            name: "mlx-community/Qwen3-4B-4bit".into(),
+            path: "/models/mlx".into(),
+            mmproj: None,
+            format: crate::models::ModelFormat::Mlx,
+            size_bytes: 0,
+            quant: None,
+            param_hint: None,
+            source: crate::models::ModelSource::HfCache,
+        };
+        let mut preset = Config::default().preset_for("mlx");
+        preset.host = "127.0.0.1".into();
+        preset.port = 8081;
+        preset.extra_args = vec!["--trust-remote-code".into()];
+        let cmd = mlx_command(&model, &preset);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-m",
+                "mlx_lm.server",
+                "--model",
+                "/models/mlx",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8081",
+                "--trust-remote-code",
+            ]
+        );
+    }
+
+    #[test]
     fn binary_override_replaces_only_the_named_program() {
         let marker = std::env::temp_dir().join(format!(
             "llmserve-override-{}-llama-server",
@@ -654,6 +696,58 @@ mod tests {
         let result = launch(&model, &Backend::Ollama, &config);
         assert!(result.is_err());
         assert!(result.err().unwrap().contains("registry"));
+    }
+
+    #[test]
+    fn file_backends_reject_registry_placeholders_before_spawn() {
+        let config = Config::default();
+        let cases = [
+            (
+                Backend::LlamaServer,
+                "ollama:llama3:latest",
+                crate::models::ModelSource::Ollama,
+            ),
+            (
+                Backend::KoboldCpp,
+                "lmstudio:nvidia/nemotron",
+                crate::models::ModelSource::LmStudio,
+            ),
+            (
+                Backend::Lemonade,
+                "lemonade:qwen",
+                crate::models::ModelSource::Lemonade,
+            ),
+            (
+                Backend::LocalAi,
+                "fastflowlm:phi",
+                crate::models::ModelSource::FastFlowLm,
+            ),
+        ];
+        for (backend, path, source) in cases {
+            let model = DiscoveredModel {
+                name: "registry-model".into(),
+                path: path.into(),
+                mmproj: None,
+                format: crate::models::ModelFormat::Gguf,
+                size_bytes: 0,
+                quant: None,
+                param_hint: None,
+                source,
+            };
+            let err = match launch(&model, &backend, &config) {
+                Err(err) => err,
+                Ok(_) => panic!("launch must fail for {path}"),
+            };
+            assert!(
+                err.contains("registry entry"),
+                "{path} via {}: {err}",
+                backend.label()
+            );
+            assert!(
+                !err.contains("Failed to start"),
+                "must not try to spawn a process for {path}: {err}"
+            );
+        }
     }
 
     #[test]

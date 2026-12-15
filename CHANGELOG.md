@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.0.11](https://github.com/AlexsJones/llmserve/compare/v0.0.10...v0.0.11) (2026-12-15)
+
+
+### Bug Fixes
+
+* bind to 127.0.0.1 by default and pass --host to MLX ([#74](https://github.com/AlexsJones/llmserve/issues/74)) ([6548188](https://github.com/AlexsJones/llmserve/commit/65481889411e6623702c86e5b1c542d488e61f51))
+* look for MLX models in $HF_HOME/hub ([#61](https://github.com/AlexsJones/llmserve/issues/61)) ([0bc9f04](https://github.com/AlexsJones/llmserve/commit/0bc9f04fed0ac68eceb02d7749d97a979a2ad2a0))
+* only offer backends that can launch the selected entry ([#73](https://github.com/AlexsJones/llmserve/issues/73)) ([9e0cd8f](https://github.com/AlexsJones/llmserve/commit/9e0cd8feab1c2f5084d406a1aeceadcdd2ebf698))
+* refuse to load or overwrite a config file that does not parse ([#72](https://github.com/AlexsJones/llmserve/issues/72)) ([d17084f](https://github.com/AlexsJones/llmserve/commit/d17084fedd1ea333479368ba90d611ddf4131c54))
+
 ## [0.0.10](https://github.com/AlexsJones/llmserve/compare/v0.0.9...v0.0.10) (2026-07-10)
 
 

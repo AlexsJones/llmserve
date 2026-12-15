@@ -7,6 +7,7 @@
       "bump-patch-for-minor-pre-major": true,
       "tag-separator": "",
       "include-v-in-tag": true,
+      "include-component-in-tag": false,
       "changelog-path": "CHANGELOG.md",
       "versioning": "default"
     }

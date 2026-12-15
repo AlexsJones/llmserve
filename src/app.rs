@@ -5,7 +5,7 @@ use crate::backends::{
 use crate::config::{Config, ResolvedPreset};
 use crate::models::{
     DiscoveredModel, ModelFormat, ModelSource, add_fastflowlm_models, add_lemonade_models,
-    add_lmstudio_models, add_ollama_models, discover_models, hf_hub_dir, registry_kind,
+    add_lmstudio_models, add_ollama_models, discover, hf_hub_dir, registry_kind,
 };
 use crate::server::{self, ServerHandle};
 use crate::theme::Theme;
@@ -141,6 +141,8 @@ pub struct App {
     pub should_quit: bool,
 
     pub models: Vec<DiscoveredModel>,
+    /// `.gguf` files the last scan left out (LFS pointers, incomplete splits).
+    pub skipped_files: usize,
     pub filtered: Vec<usize>,
     pub selected: usize,
     pub scroll_offset: usize,
@@ -214,7 +216,9 @@ impl App {
         let theme = Theme::load();
         let backends = detect_backends();
 
-        let mut models = discover_models(&config.extra_model_dirs);
+        let found = discover(&config.extra_model_dirs);
+        let skipped_files = found.skipped.len();
+        let mut models = found.models;
         fetch_api_models(&backends, &mut models);
 
         let selected_backend = if let Some(ref pref) = config.default_backend {
@@ -228,7 +232,8 @@ impl App {
             first_available(&backends)
         };
 
-        let filtered: Vec<usize> = (0..models.len()).collect();
+        let model_count = models.len();
+        let filtered: Vec<usize> = (0..model_count).collect();
         let tree_nodes = build_tree(&models, &config);
 
         Ok(App {
@@ -236,6 +241,7 @@ impl App {
             focus: Focus::Table,
             should_quit: false,
             models,
+            skipped_files,
             filtered,
             selected: 0,
             scroll_offset: 0,
@@ -270,7 +276,7 @@ impl App {
             add_dir_input: String::new(),
             add_dir_completions: Vec::new(),
             add_dir_completion_idx: 0,
-            status_message: None,
+            status_message: (skipped_files > 0).then(|| found_message(model_count, skipped_files)),
             config,
             theme,
         })
@@ -284,8 +290,9 @@ impl App {
         self.filtered.get(self.selected).map(|&i| &self.models[i])
     }
 
-    pub fn is_model_served(&self, model_name: &str) -> bool {
-        self.servers.iter().any(|s| s.model_name == model_name)
+    /// Whether this model is being served. Compares paths: names are for people.
+    pub fn is_model_served(&self, model: &DiscoveredModel) -> bool {
+        self.servers.iter().any(|s| s.model.path == model.path)
     }
 
     pub fn next_available_port(&self) -> u16 {
@@ -820,7 +827,7 @@ impl App {
         };
         self.servers
             .iter()
-            .any(|s| s.model_name == model.name && s.backend == backend.backend)
+            .any(|s| s.model.path == model.path && s.backend == backend.backend)
     }
 
     pub fn confirm_cycle_backend_right(&mut self) {
@@ -1287,11 +1294,13 @@ impl App {
     pub fn refresh(&mut self) {
         self.backends = detect_backends();
         self.rebuild_models();
-        self.status_message = Some(format!("Found {} models", self.models.len()));
+        self.status_message = Some(found_message(self.models.len(), self.skipped_files));
     }
 
     fn rebuild_models(&mut self) {
-        self.models = discover_models(&self.config.extra_model_dirs);
+        let found = discover(&self.config.extra_model_dirs);
+        self.models = found.models;
+        self.skipped_files = found.skipped.len();
         fetch_api_models(&self.backends, &mut self.models);
         self.tree_nodes = build_tree(&self.models, &self.config);
         self.apply_filters();
@@ -1302,6 +1311,14 @@ impl App {
     pub fn cycle_theme(&mut self) {
         self.theme = self.theme.next();
         self.theme.save();
+    }
+}
+
+fn found_message(models: usize, skipped: usize) -> String {
+    if skipped == 0 {
+        format!("Found {models} models")
+    } else {
+        format!("Found {models} models, skipped {skipped} incomplete files")
     }
 }
 
@@ -1399,7 +1416,7 @@ fn build_tree(models: &[DiscoveredModel], config: &Config) -> Vec<TreeNode> {
         ),
         (
             ModelSource::HfCache,
-            "HF/MLX",
+            "Hugging Face",
             Some(hf_hub_dir(&home, std::env::var("HF_HOME").ok())),
         ),
         (
@@ -1624,6 +1641,7 @@ mod tests {
             add_dir_completions: Vec::new(),
             add_dir_completion_idx: 0,
             status_message: None,
+            skipped_files: 0,
             models: vec![model],
             config,
             theme: Theme::Default,

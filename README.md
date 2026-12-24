@@ -14,7 +14,7 @@
 
 If you're like me, you've got dozens of GGUF and MLX models scattered across LM Studio, HuggingFace cache, and random directories — and you want to quickly spin one up with whichever inference engine happens to be installed. llmserve is the front door for that. It finds your models, finds your backends, and gets out of the way.
 
-It auto-detects nine locally installed inference engines (llama-server, KoboldCpp, LocalAI, Lemonade, MLX, Ollama, vLLM, LM Studio, and FastFlowLM), discovers model files across multiple locations, and lets you launch servers with live log output — all from a single interactive TUI. No config files to write, no CLI flags to remember.
+It auto-detects ten locally installed inference engines (llama-server, KoboldCpp, LocalAI, Lemonade, MLX, Rapid-MLX, Ollama, vLLM, LM Studio, and FastFlowLM), discovers model files across multiple locations, and lets you launch servers with live log output — all from a single interactive TUI. No config files to write, no CLI flags to remember.
 
 > **Sister project:** Use [llmfit](https://github.com/AlexsJones/llmfit) to figure out *which* models fit your hardware, then use llmserve to actually *run* them.
 
@@ -109,7 +109,7 @@ The dialog shows the resolved preset for the selected backend (context size, fla
 
 ## Features
 
-- **Auto-detects inference backends** — llama-server, KoboldCpp, LocalAI, Lemonade, MLX (Apple Silicon), Ollama, vLLM, LM Studio, FastFlowLM
+- **Auto-detects inference backends** — llama-server, KoboldCpp, LocalAI, Lemonade, MLX (Apple Silicon), Rapid-MLX (Apple Silicon), Ollama, vLLM, LM Studio, FastFlowLM
 - **Source tree** — collapsible file tree showing all model locations with model counts and green dots for serving models
 - **Add directories live** — press `a`, type a path with tab-completion, and the directory is scanned immediately and persisted to config
 - **Filter by source** — click a source in the tree to show only its models
@@ -205,7 +205,7 @@ port = 52625
 
 ## Backend detection
 
-llmserve detects 9 backends at startup. On Windows, binary lookup uses `where`; on macOS and Linux it uses `which`.
+llmserve detects 10 backends at startup. On Windows, binary lookup uses `where`; on macOS and Linux it uses `which`.
 
 | Backend | Launches a local file | Registry rows | Detection | Env override |
 |---------|------------------------|---------------|-----------|-------------|
@@ -214,12 +214,13 @@ llmserve detects 9 backends at startup. On Windows, binary lookup uses `where`; 
 | LocalAI | GGUF | — | `local-ai` binary, `GET /v1/models` on `:8080`, or a `localai/localai` container | `LOCALAI_HOST` |
 | Lemonade | GGUF | listed as `lemonade:<id>`, not launched | `lemonade` binary, or `GET /api/v1/health` on `127.0.0.1:8000` | `LEMONADE_HOST` |
 | MLX | MLX directory (macOS) | — | `python3 -c "import mlx_lm"` | — |
+| Rapid-MLX | MLX directory (macOS) | — | `rapid-mlx` binary, or `GET /v1/models` on `127.0.0.1:8000` listing `owned_by: "rapid-mlx"` | `RAPID_MLX_HOST` |
 | Ollama | — | listed as `ollama:<name>`, not launched | `GET /api/tags` on `:11434` | `OLLAMA_HOST` |
-| vLLM | — | — | `vllm` binary, or `GET /v1/models` on `:8000` | `VLLM_HOST` |
+| vLLM | — | — | `vllm` binary, or `GET /v1/models` on `:8000` (not a Rapid-MLX server) | `VLLM_HOST` |
 | LM Studio | — | listed as `lmstudio:<id>` when the file is not already on disk; on-disk GGUF is launched like any other file | `GET /v1/models` on `127.0.0.1:1234` | `LMSTUDIO_HOST` |
 | FastFlowLM | — | listed as `fastflowlm:<id>`, not launched | `flm` binary, or `GET /v1/models` on `127.0.0.1:52625` | `FLM_HOST` |
 
-MLX is passed `--host` as well as `--port`. The default host is `127.0.0.1`. vLLM is detected, and its preset exists, but launch still refuses a local GGUF: vLLM wants a Hugging Face model id.
+MLX and Rapid-MLX are passed `--host` as well as `--port`. The default host is `127.0.0.1`. vLLM is detected, and its preset exists, but launch still refuses a local GGUF: vLLM wants a Hugging Face model id. Rapid-MLX installs with `pip install rapid-mlx` (Python 3.12+) or `brew install raullenchai/rapid-mlx/rapid-mlx`.
 
 ## Model discovery
 
@@ -253,7 +254,7 @@ src/
   main.rs       — Terminal init/restore, main loop
   lib.rs        — Module exports for integration tests
   app.rs        — App state, input modes, navigation, filtering, serve lifecycle
-  backends.rs   — Backend detection (9 backends: llama-server, KoboldCpp, LocalAI, Lemonade, MLX, Ollama, vLLM, LM Studio, FastFlowLM)
+  backends.rs   — Backend detection (10 backends: llama-server, KoboldCpp, LocalAI, Lemonade, MLX, Rapid-MLX, Ollama, vLLM, LM Studio, FastFlowLM)
   config.rs     — Config + per-backend presets, load/save TOML
   events.rs     — Crossterm event handling, vim-style keybindings
   models.rs     — Model discovery from disk + APIs

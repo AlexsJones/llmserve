@@ -291,6 +291,7 @@ pub fn launch_with(
     match backend {
         Backend::LlamaServer => launch_llama_server(model, preset),
         Backend::MlxLm => launch_mlx(model, preset),
+        Backend::RapidMlx => launch_rapid_mlx(model, preset),
         Backend::KoboldCpp => launch_koboldcpp(model, preset),
         Backend::LocalAi => launch_localai(model, preset),
         Backend::Lemonade => launch_lemonade(model, preset),
@@ -401,6 +402,35 @@ fn launch_mlx(model: &DiscoveredModel, preset: &ResolvedPreset) -> Result<Server
         .map_err(|e| format!("Failed to start mlx_lm.server: {e}"))?;
 
     Ok(make_handle(Backend::MlxLm, model, preset, child))
+}
+
+fn rapid_mlx_command(model: &DiscoveredModel, preset: &ResolvedPreset) -> Command {
+    let mut cmd = command_for("rapid-mlx");
+    cmd.arg("serve")
+        .arg(&model.path)
+        .arg("--host")
+        .arg(&preset.host)
+        .arg("--port")
+        .arg(preset.port.to_string());
+
+    for arg in &preset.extra_args {
+        cmd.arg(arg);
+    }
+    cmd
+}
+
+fn launch_rapid_mlx(
+    model: &DiscoveredModel,
+    preset: &ResolvedPreset,
+) -> Result<ServerHandle, String> {
+    let mut cmd = rapid_mlx_command(model, preset);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start rapid-mlx: {e}"))?;
+
+    Ok(make_handle(Backend::RapidMlx, model, preset, child))
 }
 
 fn launch_koboldcpp(
@@ -608,6 +638,38 @@ mod tests {
             source: crate::models::ModelSource::ExtraDir,
         };
         assert!(is_large_model(&model));
+    }
+
+    #[test]
+    fn rapid_mlx_command_serves_the_model_directory() {
+        let model = DiscoveredModel {
+            name: "mlx-community/Qwen3.5-4B-MLX-4bit".into(),
+            path: "/models/mlx".into(),
+            mmproj: None,
+            format: crate::models::ModelFormat::Mlx,
+            size_bytes: 0,
+            quant: None,
+            param_hint: None,
+            source: crate::models::ModelSource::HfCache,
+        };
+        let mut preset = Config::default().preset_for("rapid-mlx");
+        preset.port = 8081;
+        let cmd = rapid_mlx_command(&model, &preset);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "serve",
+                "/models/mlx",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8081"
+            ]
+        );
     }
 
     #[test]

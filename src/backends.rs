@@ -313,8 +313,9 @@ pub fn fetch_lmstudio_models(api_url: &str) -> Vec<(String, u64)> {
 fn detect_vllm() -> DetectedBackend {
     // Check for running vLLM server first (default port 8000, OpenAI-compatible)
     let url = std::env::var("VLLM_HOST").unwrap_or_else(|_| "http://localhost:8000".into());
-    let agent = http_agent();
-    let server_running = agent.get(&format!("{url}/v1/models")).call().is_ok();
+    // Other OpenAI-compatible servers default to port 8000 too; only count
+    // this one as vLLM when its models are not owned by a different engine.
+    let server_running = model_owners(&url).is_some_and(|owners| !is_rapid_mlx(&owners));
 
     // Also check for the vllm binary so we can launch it
     let binary = find_binary("vllm");
@@ -325,6 +326,29 @@ fn detect_vllm() -> DetectedBackend {
         binary_path: binary,
         api_url: Some(url),
     }
+}
+
+/// `owned_by` of every model a running OpenAI-compatible server lists, or
+/// `None` when nothing answers `GET {url}/v1/models`.
+fn model_owners(url: &str) -> Option<Vec<String>> {
+    let mut response = http_agent().get(&format!("{url}/v1/models")).call().ok()?;
+    let body = response.body_mut().read_to_string().unwrap_or_default();
+    let json = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+    Some(
+        json.get("data")
+            .and_then(|d| d.as_array())
+            .map(|data| {
+                data.iter()
+                    .filter_map(|m| m.get("owned_by")?.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// Rapid-MLX stamps `owned_by: "rapid-mlx"` on the models it lists.
+fn is_rapid_mlx(owners: &[String]) -> bool {
+    owners.iter().any(|o| o == "rapid-mlx")
 }
 
 fn detect_koboldcpp() -> DetectedBackend {
@@ -580,6 +604,13 @@ mod tests {
             api_url: None,
         };
         assert_eq!(unavailable.status_label(), "not found");
+    }
+
+    #[test]
+    fn rapid_mlx_server_is_not_counted_as_vllm() {
+        assert!(is_rapid_mlx(&["rapid-mlx".to_string()]));
+        assert!(!is_rapid_mlx(&["vllm".to_string()]));
+        assert!(!is_rapid_mlx(&[]));
     }
 
     #[test]

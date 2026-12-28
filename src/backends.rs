@@ -319,7 +319,8 @@ pub fn fetch_lmstudio_models(api_url: &str) -> Vec<(String, u64)> {
 fn detect_vllm() -> DetectedBackend {
     // Check for running vLLM server first (default port 8000, OpenAI-compatible)
     let url = std::env::var("VLLM_HOST").unwrap_or_else(|_| "http://localhost:8000".into());
-    // A Rapid-MLX server on the same default port answers too; it is not vLLM.
+    // Other OpenAI-compatible servers default to port 8000 too; only count
+    // this one as vLLM when its models are not owned by a different engine.
     let server_running = model_owners(&url).is_some_and(|owners| !is_rapid_mlx(&owners));
 
     // Also check for the vllm binary so we can launch it
@@ -620,13 +621,6 @@ mod tests {
     }
 
     #[test]
-    fn rapid_mlx_is_told_apart_by_owned_by() {
-        assert!(is_rapid_mlx(&["rapid-mlx".to_string()]));
-        assert!(!is_rapid_mlx(&["vllm".to_string()]));
-        assert!(!is_rapid_mlx(&[]));
-    }
-
-    #[test]
     fn detected_backend_status_labels() {
         let available = DetectedBackend {
             backend: Backend::LlamaServer,
@@ -643,6 +637,13 @@ mod tests {
             api_url: None,
         };
         assert_eq!(unavailable.status_label(), "not found");
+    }
+
+    #[test]
+    fn rapid_mlx_server_is_not_counted_as_vllm() {
+        assert!(is_rapid_mlx(&["rapid-mlx".to_string()]));
+        assert!(!is_rapid_mlx(&["vllm".to_string()]));
+        assert!(!is_rapid_mlx(&[]));
     }
 
     #[test]

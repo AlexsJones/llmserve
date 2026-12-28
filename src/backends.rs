@@ -12,11 +12,12 @@ pub enum Backend {
     LocalAi,
     Lemonade,
     FastFlowLm,
+    RapidMlx,
 }
 
 impl Backend {
     /// Detection order. Kept in one place so the serve dialog and tests agree.
-    pub const ALL: [Backend; 9] = [
+    pub const ALL: [Backend; 10] = [
         Backend::LlamaServer,
         Backend::Ollama,
         Backend::MlxLm,
@@ -26,6 +27,7 @@ impl Backend {
         Backend::LocalAi,
         Backend::Lemonade,
         Backend::FastFlowLm,
+        Backend::RapidMlx,
     ];
 }
 
@@ -41,6 +43,7 @@ impl Backend {
             Backend::LocalAi => "LocalAI",
             Backend::Lemonade => "Lemonade",
             Backend::FastFlowLm => "FastFlowLM",
+            Backend::RapidMlx => "Rapid-MLX",
         }
     }
 
@@ -54,7 +57,7 @@ impl Backend {
 
     /// Whether this backend can serve a local MLX model directory.
     pub fn can_serve_local_mlx(&self) -> bool {
-        matches!(self, Backend::MlxLm)
+        matches!(self, Backend::MlxLm | Backend::RapidMlx)
     }
 
     /// Whether this backend can serve a model from a local file/directory.
@@ -99,6 +102,7 @@ impl Backend {
             Backend::LlamaServer
             | Backend::KoboldCpp
             | Backend::MlxLm
+            | Backend::RapidMlx
             | Backend::LocalAi
             | Backend::Lemonade => None,
             Backend::Ollama => Some("Ollama uses its own model registry, not local files"),
@@ -133,7 +137,7 @@ fn http_agent() -> ureq::Agent {
 pub fn detect_backends() -> Vec<DetectedBackend> {
     // Several detectors make HTTP probes with an 800ms timeout; run them all
     // concurrently so detection costs one probe's latency, not the sum.
-    let detectors: [(Backend, fn() -> DetectedBackend); 9] = [
+    let detectors: [(Backend, fn() -> DetectedBackend); 10] = [
         (Backend::LlamaServer, detect_llama_server),
         (Backend::Ollama, detect_ollama),
         (Backend::MlxLm, detect_mlx),
@@ -143,6 +147,7 @@ pub fn detect_backends() -> Vec<DetectedBackend> {
         (Backend::LocalAi, detect_localai),
         (Backend::Lemonade, detect_lemonade),
         (Backend::FastFlowLm, detect_fastflowlm),
+        (Backend::RapidMlx, detect_rapid_mlx),
     ];
     std::thread::scope(|s| {
         detectors
@@ -264,6 +269,7 @@ pub fn backend_key(backend: &Backend) -> &'static str {
         Backend::LocalAi => "localai",
         Backend::Lemonade => "lemonade",
         Backend::FastFlowLm => "fastflowlm",
+        Backend::RapidMlx => "rapid-mlx",
     }
 }
 
@@ -349,6 +355,28 @@ fn model_owners(url: &str) -> Option<Vec<String>> {
 /// Rapid-MLX stamps `owned_by: "rapid-mlx"` on the models it lists.
 fn is_rapid_mlx(owners: &[String]) -> bool {
     owners.iter().any(|o| o == "rapid-mlx")
+}
+
+fn detect_rapid_mlx() -> DetectedBackend {
+    let url = std::env::var("RAPID_MLX_HOST").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
+    if !cfg!(target_os = "macos") {
+        return DetectedBackend {
+            backend: Backend::RapidMlx,
+            available: false,
+            binary_path: None,
+            api_url: Some(url),
+        };
+    }
+
+    let binary = find_binary("rapid-mlx");
+    let server_running = binary.is_none() && model_owners(&url).is_some_and(|o| is_rapid_mlx(&o));
+
+    DetectedBackend {
+        backend: Backend::RapidMlx,
+        available: binary.is_some() || server_running,
+        binary_path: binary,
+        api_url: Some(url),
+    }
 }
 
 fn detect_koboldcpp() -> DetectedBackend {
@@ -451,6 +479,7 @@ mod tests {
         assert_eq!(Backend::LlamaServer.label(), "llama-server");
         assert_eq!(Backend::Ollama.label(), "Ollama");
         assert_eq!(Backend::MlxLm.label(), "MLX");
+        assert_eq!(Backend::RapidMlx.label(), "Rapid-MLX");
         assert_eq!(Backend::LmStudio.label(), "LM Studio");
         assert_eq!(Backend::Vllm.label(), "vLLM");
         assert_eq!(Backend::KoboldCpp.label(), "KoboldCpp");
@@ -474,6 +503,8 @@ mod tests {
         assert!(!Backend::LmStudio.can_serve_local_gguf());
         // MLX
         assert!(Backend::MlxLm.can_serve_local_mlx());
+        assert!(Backend::RapidMlx.can_serve_local_mlx());
+        assert!(!Backend::RapidMlx.can_serve_local_gguf());
         assert!(!Backend::LlamaServer.can_serve_local_mlx());
         assert!(!Backend::LocalAi.can_serve_local_mlx());
         // Combined check
@@ -570,6 +601,7 @@ mod tests {
         assert!(Backend::LlamaServer.local_serve_reason().is_none());
         assert!(Backend::KoboldCpp.local_serve_reason().is_none());
         assert!(Backend::MlxLm.local_serve_reason().is_none());
+        assert!(Backend::RapidMlx.local_serve_reason().is_none());
         assert!(Backend::LocalAi.local_serve_reason().is_none());
         assert!(Backend::Lemonade.local_serve_reason().is_none());
     }
@@ -585,6 +617,7 @@ mod tests {
         assert_eq!(backend_key(&Backend::LocalAi), "localai");
         assert_eq!(backend_key(&Backend::Lemonade), "lemonade");
         assert_eq!(backend_key(&Backend::FastFlowLm), "fastflowlm");
+        assert_eq!(backend_key(&Backend::RapidMlx), "rapid-mlx");
     }
 
     #[test]
@@ -614,9 +647,9 @@ mod tests {
     }
 
     #[test]
-    fn detect_backends_returns_nine() {
+    fn detect_backends_returns_ten() {
         let backends = detect_backends();
-        assert_eq!(backends.len(), 9);
+        assert_eq!(backends.len(), 10);
         assert_eq!(backends[0].backend, Backend::LlamaServer);
         assert_eq!(backends[1].backend, Backend::Ollama);
         assert_eq!(backends[2].backend, Backend::MlxLm);
@@ -626,5 +659,6 @@ mod tests {
         assert_eq!(backends[6].backend, Backend::LocalAi);
         assert_eq!(backends[7].backend, Backend::Lemonade);
         assert_eq!(backends[8].backend, Backend::FastFlowLm);
+        assert_eq!(backends[9].backend, Backend::RapidMlx);
     }
 }

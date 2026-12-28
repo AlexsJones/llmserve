@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.12](https://github.com/AlexsJones/llmserve/compare/v0.0.11...v0.0.12) (2026-12-28)
+
+
+### Bug Fixes
+
+* don't label a Rapid-MLX server on port 8000 as vLLM ([#88](https://github.com/AlexsJones/llmserve/issues/88)) ([373997f](https://github.com/AlexsJones/llmserve/commit/373997ffb8238d29a8567997ded1ff9d191044ca))
+
 ## [0.0.11](https://github.com/AlexsJones/llmserve/compare/v0.0.10...v0.0.11) (2026-12-15)
 
 

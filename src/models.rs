@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -133,9 +134,22 @@ impl DiscoveredModel {
     }
 }
 
+/// What a disk scan found.
+#[derive(Debug, Default)]
+pub struct Discovery {
+    pub models: Vec<DiscoveredModel>,
+    /// `.gguf` files that are not usable models: Git LFS pointers, files that
+    /// are not GGUF at all, and split models with a missing part.
+    pub skipped: Vec<PathBuf>,
+}
+
 pub fn discover_models(extra_dirs: &[PathBuf]) -> Vec<DiscoveredModel> {
-    let mut models = Vec::new();
-    let mut seen_paths = std::collections::HashSet::new();
+    discover(extra_dirs).models
+}
+
+pub fn discover(extra_dirs: &[PathBuf]) -> Discovery {
+    let mut models = Discovery::default();
+    let mut seen_paths = HashSet::new();
 
     let home = dirs::home_dir().unwrap_or_default();
 
@@ -192,6 +206,16 @@ pub fn discover_models(extra_dirs: &[PathBuf]) -> Vec<DiscoveredModel> {
         &mut seen_paths,
     );
 
+    // llama.cpp's own download cache (`llama-server -hf ...`)
+    for dir in llama_cache_dirs(&home, std::env::var("LLAMA_CACHE").ok()) {
+        scan_gguf_dir(
+            &dir,
+            ModelSource::LlamaCppCache,
+            &mut models,
+            &mut seen_paths,
+        );
+    }
+
     // llmfit cache
     let llmfit_dir = home.join(".cache").join("llmfit").join("models");
     scan_gguf_dir(
@@ -201,17 +225,59 @@ pub fn discover_models(extra_dirs: &[PathBuf]) -> Vec<DiscoveredModel> {
         &mut seen_paths,
     );
 
-    // HuggingFace cache — MLX models
+    // HuggingFace cache — MLX repos and GGUF files
     let hf_hub = hf_hub_dir(&home, std::env::var("HF_HOME").ok());
-    scan_mlx_models(&hf_hub, &mut models, &mut seen_paths);
+    scan_mlx_models(&hf_hub, &mut models.models, &mut seen_paths);
+    scan_gguf_dir(&hf_hub, ModelSource::HfCache, &mut models, &mut seen_paths);
 
     // Extra user-configured directories
     for dir in extra_dirs {
         scan_gguf_dir(dir, ModelSource::ExtraDir, &mut models, &mut seen_paths);
     }
 
-    models.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    disambiguate_names(&mut models.models);
     models
+        .models
+        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    models
+}
+
+/// Where llama.cpp keeps models it downloaded itself: `$LLAMA_CACHE`, or the
+/// platform cache directory when unset.
+pub fn llama_cache_dirs(home: &Path, llama_cache: Option<String>) -> Vec<PathBuf> {
+    if let Some(dir) = llama_cache.filter(|d| !d.is_empty()) {
+        return vec![PathBuf::from(dir)];
+    }
+    let mut dirs = vec![home.join(".cache").join("llama.cpp")];
+    if let Some(cache) = dirs::cache_dir() {
+        let platform = cache.join("llama.cpp");
+        if !dirs.contains(&platform) {
+            dirs.push(platform);
+        }
+    }
+    dirs
+}
+
+/// Give models that share a name a distinguishing suffix, so every row can be
+/// told apart on screen and addressed from the command line.
+fn disambiguate_names(models: &mut [DiscoveredModel]) {
+    for pass in 0..2 {
+        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, m) in models.iter().enumerate() {
+            groups.entry(m.name.to_lowercase()).or_default().push(i);
+        }
+        for indices in groups.into_values().filter(|g| g.len() > 1) {
+            for (n, i) in indices.into_iter().enumerate() {
+                let m = &mut models[i];
+                if pass == 0 {
+                    let label = folder_label(m.path.parent().unwrap_or(Path::new("")));
+                    m.name = format!("{} ({label})", m.name);
+                } else if n > 0 {
+                    m.name = format!("{} #{}", m.name, n + 1);
+                }
+            }
+        }
+    }
 }
 
 /// HuggingFace hub cache: `$HF_HOME/hub`, or `~/.cache/huggingface/hub` when unset.
@@ -222,70 +288,240 @@ pub fn hf_hub_dir(home: &Path, hf_home: Option<String>) -> PathBuf {
     }
 }
 
+/// A model on disk: one file, or the ordered parts of a split model.
+struct GgufFiles {
+    first: PathBuf,
+    size_bytes: u64,
+}
+
+/// `name-00001-of-00003.gguf` → `("name", 1, 3)`, given the file stem.
+fn split_part(stem: &str) -> Option<(&str, u32, u32)> {
+    let (rest, total) = stem.rsplit_once("-of-")?;
+    let (base, part) = rest.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(part) || !digits(total) {
+        return None;
+    }
+    Some((base, part.parse().ok()?, total.parse().ok()?))
+}
+
+fn has_gguf_magic(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .is_ok()
+        && &magic == b"GGUF"
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// A readable label for a folder. Inside a Hugging Face cache the folder is a
+/// commit hash, so use the repo name from `models--<owner>--<repo>` instead.
+fn folder_label(dir: &Path) -> String {
+    for part in dir.components().rev() {
+        let part = part.as_os_str().to_string_lossy();
+        if let Some(repo) = part.strip_prefix("models--") {
+            return repo.rsplit("--").next().unwrap_or(repo).to_string();
+        }
+    }
+    dir.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Display name for a GGUF file: its stem without the split suffix. Files with
+/// a generic stem (`model-Q8_0.gguf`) borrow the name of their folder.
+fn gguf_name(path: &Path) -> String {
+    let stem = file_stem(path);
+    let stem = split_part(&stem).map_or(stem.as_str(), |(base, _, _)| base);
+    let quant = parse_quant(stem);
+    let mut base = stem.to_lowercase();
+    if let Some(q) = &quant {
+        base = base.replace(&q.to_lowercase(), "");
+    }
+    let base = base.trim_matches(|c: char| !c.is_alphanumeric());
+    if !matches!(base, "" | "model" | "ggml-model" | "gguf" | "ud") {
+        return stem.to_string();
+    }
+    let folder = path.parent().map(folder_label).unwrap_or_default();
+    let folder = folder
+        .strip_suffix("-GGUF")
+        .or_else(|| folder.strip_suffix("-gguf"))
+        .unwrap_or(&folder);
+    match quant {
+        Some(q) if !folder.to_uppercase().contains(&q.to_uppercase()) => format!("{folder}-{q}"),
+        _ => folder.to_string(),
+    }
+}
+
 fn scan_gguf_dir(
     dir: &Path,
     source: ModelSource,
-    models: &mut Vec<DiscoveredModel>,
-    seen: &mut std::collections::HashSet<PathBuf>,
+    found: &mut Discovery,
+    seen: &mut HashSet<PathBuf>,
 ) {
     if !dir.is_dir() {
         return;
     }
 
-    for entry in WalkDir::new(dir).min_depth(1).into_iter().flatten() {
+    // Whole files, and the parts of split models keyed by folder + base name.
+    let mut models: Vec<GgufFiles> = Vec::new();
+    let mut splits: BTreeMap<(PathBuf, String, u32), BTreeMap<u32, PathBuf>> = BTreeMap::new();
+
+    for entry in WalkDir::new(dir)
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter()
+        .flatten()
+    {
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "gguf") {
-            let fname = path.file_name().unwrap().to_string_lossy();
-            if fname.starts_with("mmproj") {
-                continue;
-            }
-            if !seen.insert(path.to_path_buf()) {
-                continue;
-            }
-
-            let parent = path.parent().unwrap();
-            let mmproj = find_mmproj(parent);
-            let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            let dir_name = parent.file_name().unwrap().to_string_lossy().to_string();
-
-            // If the file lives directly in the scan root (flat layout), the
-            // parent dir name is not model-specific — fall back to the file
-            // stem so each model gets a distinct, informative name.
-            let file_stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| fname.to_string());
-            let name = if parent == dir {
-                file_stem.clone()
-            } else {
-                dir_name.clone()
-            };
-            let param_source = if parent == dir { &file_stem } else { &dir_name };
-
-            // Prefer the filename hint (free); fall back to the GGUF header's
-            // size label for files with uninformative names.
-            let param_hint = parse_params(param_source)
-                .or_else(|| read_gguf_meta(path).and_then(|m| m.size_label));
-
-            models.push(DiscoveredModel {
-                name,
-                path: path.to_path_buf(),
-                mmproj,
-                format: ModelFormat::Gguf,
-                size_bytes,
-                quant: parse_quant(&fname),
-                param_hint,
-                source: source.clone(),
-            });
+        if path.extension().is_none_or(|e| e != "gguf") || !path.is_file() {
+            continue;
         }
+        let stem = file_stem(path);
+        if is_mmproj(&stem) {
+            continue;
+        }
+        // Compare real files: a Hugging Face cache links the same blob from
+        // every snapshot, and people symlink models between folders.
+        let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !seen.insert(real) {
+            continue;
+        }
+        if !has_gguf_magic(path) {
+            found.skipped.push(path.to_path_buf());
+            continue;
+        }
+        let parent = path.parent().unwrap_or(dir).to_path_buf();
+        match split_part(&stem) {
+            Some((base, part, total)) => {
+                splits
+                    .entry((parent, base.to_string(), total))
+                    .or_default()
+                    .insert(part, path.to_path_buf());
+            }
+            None => models.push(GgufFiles {
+                first: path.to_path_buf(),
+                size_bytes: file_size(path),
+            }),
+        }
+    }
+
+    for ((_, _, total), parts) in splits {
+        match parts.get(&1) {
+            // Backends take the first part and find the others themselves.
+            Some(first) if parts.len() == total as usize => models.push(GgufFiles {
+                first: first.clone(),
+                size_bytes: parts.values().map(|p| file_size(p)).sum(),
+            }),
+            _ => found.skipped.extend(parts.into_values()),
+        }
+    }
+
+    for files in models {
+        let mmproj = mmproj_for(&files.first, dir);
+        found.models.push(gguf_model(files, mmproj, source.clone()));
     }
 }
 
-fn scan_mlx_models(
-    hf_hub: &Path,
-    models: &mut Vec<DiscoveredModel>,
-    seen: &mut std::collections::HashSet<PathBuf>,
-) {
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn gguf_model(files: GgufFiles, mmproj: Option<PathBuf>, source: ModelSource) -> DiscoveredModel {
+    let name = gguf_name(&files.first);
+    // Prefer the name (free), then the folder, then the header's size label.
+    let param_hint = parse_params(&name)
+        .or_else(|| {
+            files
+                .first
+                .parent()
+                .and_then(|p| parse_params(&folder_label(p)))
+        })
+        .or_else(|| read_gguf_meta(&files.first).and_then(|m| m.size_label));
+    DiscoveredModel {
+        quant: parse_quant(&name),
+        name,
+        path: files.first,
+        mmproj,
+        format: ModelFormat::Gguf,
+        size_bytes: files.size_bytes,
+        param_hint,
+        source,
+    }
+}
+
+/// Build a model from a path the user gave us, which need not be under any
+/// scanned folder. Any part of a split model stands for the whole.
+pub fn model_from_path(path: &Path) -> Result<DiscoveredModel, String> {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let shown = path.display();
+    if path.is_dir() {
+        if !path.join("config.json").is_file() {
+            return Err(format!(
+                "{shown} is a folder without a config.json, so it is not an MLX model. For a GGUF model, give the .gguf file."
+            ));
+        }
+        let name = folder_label(&path);
+        return Ok(DiscoveredModel {
+            quant: parse_quant(&name),
+            param_hint: parse_params(&name),
+            name,
+            size_bytes: safetensors_size(&path),
+            path,
+            mmproj: None,
+            format: ModelFormat::Mlx,
+            source: ModelSource::ExtraDir,
+        });
+    }
+    if !path.is_file() {
+        return Err(format!("{shown} does not exist"));
+    }
+    if !has_gguf_magic(&path) {
+        return Err(format!(
+            "{shown} is not a GGUF file (it may be a Git LFS pointer or an unfinished download)"
+        ));
+    }
+    let stem = file_stem(&path);
+    let files = match split_part(&stem) {
+        None => GgufFiles {
+            size_bytes: file_size(&path),
+            first: path.clone(),
+        },
+        Some((base, _, total)) => {
+            let part = |n: u32| path.with_file_name(format!("{base}-{n:05}-of-{total:05}.gguf"));
+            if let Some(missing) = (1..=total).map(part).find(|p| !has_gguf_magic(p)) {
+                return Err(format!(
+                    "part of this split model is missing or incomplete: {}",
+                    missing.display()
+                ));
+            }
+            GgufFiles {
+                first: part(1),
+                size_bytes: (1..=total).map(|n| file_size(&part(n))).sum(),
+            }
+        }
+    };
+    let mmproj = mmproj_for(&files.first, Path::new(""));
+    Ok(gguf_model(files, mmproj, ModelSource::ExtraDir))
+}
+
+fn safetensors_size(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "safetensors"))
+        .filter_map(|e| fs::metadata(e.path()).ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn scan_mlx_models(hf_hub: &Path, models: &mut Vec<DiscoveredModel>, seen: &mut HashSet<PathBuf>) {
     if !hf_hub.is_dir() {
         return;
     }
@@ -341,14 +577,7 @@ fn scan_mlx_models(
         }
 
         // Calculate total size of safetensors files
-        let size_bytes: u64 = fs::read_dir(&snap_path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "safetensors"))
-            .filter_map(|e| e.metadata().ok())
-            .map(|m| m.len())
-            .sum();
+        let size_bytes = safetensors_size(&snap_path);
 
         // Parse friendly name from "models--mlx-community--Qwen3.5-9B-4bit"
         let friendly = dir_name
@@ -396,7 +625,12 @@ pub fn add_lmstudio_models(models: &mut Vec<DiscoveredModel>, api_models: Vec<(S
     let existing_normalized: Vec<String> = models
         .iter()
         .filter(|m| m.source == ModelSource::LmStudio)
-        .map(|m| normalize_model_name(&m.name))
+        .flat_map(|m| {
+            let folder = m.path.parent().map(folder_label).unwrap_or_default();
+            [m.name.clone(), folder]
+        })
+        .map(|name| normalize_model_name(&name))
+        .filter(|name| !name.is_empty())
         .collect();
 
     for (id, size) in api_models {
@@ -651,17 +885,53 @@ fn skip_gguf_value<R: std::io::Read + std::io::Seek>(
     }
 }
 
-fn find_mmproj(dir: &Path) -> Option<PathBuf> {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find(|e| {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            n.starts_with("mmproj") && n.ends_with(".gguf")
-        })
-        .map(|e| e.path())
+fn is_mmproj(stem: &str) -> bool {
+    stem.to_lowercase().contains("mmproj")
+}
+
+/// The vision projector that belongs to `model`, if its folder has one.
+///
+/// In a folder per model any projector belongs to that model. `scan_root` (and
+/// llama.cpp's cache) can hold many unrelated models side by side, so there a
+/// projector must share the model's name, unless the folder only has one model.
+fn mmproj_for(model: &Path, scan_root: &Path) -> Option<PathBuf> {
+    let dir = model.parent()?;
+    let mut projectors = Vec::new();
+    let mut bases = HashSet::new();
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "gguf") {
+            continue;
+        }
+        let stem = file_stem(&path);
+        if is_mmproj(&stem) {
+            projectors.push(path);
+        } else {
+            bases.insert(base_name(&stem));
+        }
+    }
+    projectors.sort();
+    if dir != scan_root || bases.len() <= 1 {
+        return projectors.into_iter().next();
+    }
+    let base = base_name(&file_stem(model));
+    projectors.into_iter().find(|p| {
+        let projector = base_name(&file_stem(p).to_lowercase().replace("mmproj", ""));
+        !projector.is_empty() && projector == base
+    })
+}
+
+/// File stem reduced to the model it names: no split suffix, quant or case.
+fn base_name(stem: &str) -> String {
+    let stem = split_part(stem).map_or(stem, |(base, _, _)| base);
+    let mut base = stem.to_lowercase();
+    if let Some(q) = parse_quant(stem) {
+        base = base.replace(&q.to_lowercase(), "");
+    }
+    base.split(|c: char| !c.is_alphanumeric() && c != '.')
+        .filter(|part| !part.is_empty() && *part != "ud")
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 fn parse_quant(s: &str) -> Option<String> {
@@ -684,7 +954,10 @@ fn parse_quant(s: &str) -> Option<String> {
     // Check for "4bit" / "8bit" style
     for part in s.split(|c: char| !c.is_alphanumeric()) {
         let lower = part.to_lowercase();
-        if lower == "4bit" || lower == "8bit" || lower == "fp16" || lower == "bf16" {
+        if matches!(
+            lower.as_str(),
+            "4bit" | "8bit" | "fp16" | "bf16" | "f16" | "f32"
+        ) {
             return Some(lower);
         }
     }
@@ -857,6 +1130,160 @@ mod tests {
         let _ = models.len();
     }
 
+    fn scan(dir: &Path) -> Discovery {
+        let mut found = Discovery::default();
+        scan_gguf_dir(dir, ModelSource::ExtraDir, &mut found, &mut HashSet::new());
+        disambiguate_names(&mut found.models);
+        found
+    }
+
+    /// A temp folder holding `files` (relative path, contents), removed on drop.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(label: &str, files: &[(&str, &[u8])]) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("llmserve-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            for (path, body) in files {
+                let path = root.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, body).unwrap();
+            }
+            Tree(root)
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn split_models_are_one_entry_with_the_total_size() {
+        let t = Tree::new(
+            "split",
+            &[
+                ("Big/Big-Q4_K_M-00001-of-00002.gguf", b"GGUF11"),
+                ("Big/Big-Q4_K_M-00002-of-00002.gguf", b"GGUF2222"),
+            ],
+        );
+        let found = scan(&t.0);
+        assert_eq!(found.models.len(), 1);
+        assert_eq!(found.models[0].name, "Big-Q4_K_M");
+        assert_eq!(found.models[0].size_bytes, 14);
+        assert!(
+            found.models[0]
+                .path
+                .ends_with("Big-Q4_K_M-00001-of-00002.gguf")
+        );
+
+        // Any part given by hand stands for the whole model.
+        let second = t.0.join("Big/Big-Q4_K_M-00002-of-00002.gguf");
+        let model = model_from_path(&second).unwrap();
+        assert_eq!(model.path, found.models[0].path);
+        assert_eq!(model.size_bytes, 14);
+    }
+
+    #[test]
+    fn unusable_files_are_skipped_not_listed() {
+        let t = Tree::new(
+            "stub",
+            &[
+                ("a/Good-Q8_0.gguf", b"GGUF"),
+                (
+                    "a/Pointer-Q8_0.gguf",
+                    b"version https://git-lfs.github.com/spec/v1",
+                ),
+                ("b/Half-00001-of-00002.gguf", b"GGUF"),
+            ],
+        );
+        let found = scan(&t.0);
+        assert_eq!(found.models.len(), 1);
+        assert_eq!(found.models[0].name, "Good-Q8_0");
+        assert_eq!(found.skipped.len(), 2);
+        assert!(model_from_path(&t.0.join("a/Pointer-Q8_0.gguf")).is_err());
+        assert!(model_from_path(&t.0.join("b/Half-00001-of-00002.gguf")).is_err());
+    }
+
+    #[test]
+    fn quants_in_one_folder_have_distinct_names() {
+        let t = Tree::new(
+            "quants",
+            &[
+                ("Qwen-GGUF/Qwen-27B-Q3_K_M.gguf", b"GGUF"),
+                ("Qwen-GGUF/Qwen-27B-Q6_K.gguf", b"GGUF"),
+            ],
+        );
+        let names: Vec<_> = scan(&t.0).models.into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["Qwen-27B-Q3_K_M", "Qwen-27B-Q6_K"]);
+    }
+
+    #[test]
+    fn repeated_names_are_told_apart_by_folder() {
+        let t = Tree::new(
+            "dupes",
+            &[
+                ("one/Same-Q8_0.gguf", b"GGUF"),
+                ("two/Same-Q8_0.gguf", b"GGUF"),
+            ],
+        );
+        let names: Vec<_> = scan(&t.0).models.into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["Same-Q8_0 (one)", "Same-Q8_0 (two)"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hugging_face_snapshots_of_one_blob_are_one_model() {
+        let t = Tree::new("hf", &[("models--o--Repo-GGUF/blobs/abc", b"GGUF")]);
+        let repo = t.0.join("models--o--Repo-GGUF");
+        for snapshot in ["111", "222"] {
+            let dir = repo.join("snapshots").join(snapshot);
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink("../../blobs/abc", dir.join("model-Q8_0.gguf")).unwrap();
+        }
+        let models = scan(&t.0).models;
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].name, "Repo-Q8_0");
+    }
+
+    #[test]
+    fn projector_in_a_shared_folder_only_matches_its_own_model() {
+        let t = Tree::new(
+            "mmproj",
+            &[
+                ("gemma-4B-Q4_K_M.gguf", b"GGUF"),
+                ("gemma-4B-mmproj-F16.gguf", b"GGUF"),
+                ("llama-8B-Q4_K_M.gguf", b"GGUF"),
+                ("own/Qwen-Q4_0.gguf", b"GGUF"),
+                ("own/mmproj-F16.gguf", b"GGUF"),
+            ],
+        );
+        let models = scan(&t.0).models;
+        let projector = |name: &str| {
+            let m = models.iter().find(|m| m.name == name).unwrap();
+            m.mmproj.as_ref().map(|p| file_stem(p))
+        };
+        assert_eq!(models.len(), 3);
+        assert_eq!(
+            projector("gemma-4B-Q4_K_M").as_deref(),
+            Some("gemma-4B-mmproj-F16")
+        );
+        assert_eq!(projector("llama-8B-Q4_K_M"), None);
+        assert_eq!(projector("Qwen-Q4_0").as_deref(), Some("mmproj-F16"));
+    }
+
+    #[test]
+    fn llama_cache_env_replaces_the_default() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            llama_cache_dirs(home, Some("/data/llama".into())),
+            [PathBuf::from("/data/llama")]
+        );
+        assert!(llama_cache_dirs(home, None).contains(&home.join(".cache").join("llama.cpp")));
+    }
+
     #[test]
     fn scan_gguf_dir_flat_layout_uses_file_stem() {
         // Simulate a flat user directory with multiple .gguf files (e.g. a
@@ -865,12 +1292,10 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("llmserve_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        fs::write(tmp.join("Qwen3-8B-Q8_0.gguf"), b"x").unwrap();
-        fs::write(tmp.join("qwen2.5-coder-3b-q8_0.gguf"), b"x").unwrap();
+        fs::write(tmp.join("Qwen3-8B-Q8_0.gguf"), b"GGUF").unwrap();
+        fs::write(tmp.join("qwen2.5-coder-3b-q8_0.gguf"), b"GGUF").unwrap();
 
-        let mut models = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        scan_gguf_dir(&tmp, ModelSource::ExtraDir, &mut models, &mut seen);
+        let models = scan(&tmp).models;
 
         let names: std::collections::HashSet<String> =
             models.iter().map(|m| m.name.clone()).collect();
@@ -953,20 +1378,17 @@ mod tests {
     }
 
     #[test]
-    fn scan_gguf_dir_nested_layout_uses_dir_name() {
-        // LM Studio / HF-style nested layout: parent dir name is the model name.
+    fn generic_file_names_borrow_the_folder_name() {
         let tmp = std::env::temp_dir().join(format!("llmserve_test_nested_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let subdir = tmp.join("Qwen3-8B-GGUF");
         fs::create_dir_all(&subdir).unwrap();
-        fs::write(subdir.join("model-Q8_0.gguf"), b"x").unwrap();
+        fs::write(subdir.join("model-Q8_0.gguf"), b"GGUF").unwrap();
 
-        let mut models = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        scan_gguf_dir(&tmp, ModelSource::LmStudio, &mut models, &mut seen);
+        let models = scan(&tmp).models;
 
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0].name, "Qwen3-8B-GGUF");
+        assert_eq!(models[0].name, "Qwen3-8B-Q8_0");
 
         fs::remove_dir_all(&tmp).unwrap();
     }

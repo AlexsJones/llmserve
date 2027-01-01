@@ -226,12 +226,14 @@ MLX is passed `--host` as well as `--port`. The default host is `127.0.0.1`. vLL
 | Source | Linux and macOS | Windows |
 |--------|-----------------|---------|
 | LM Studio | `~/.lmstudio/models/` and, when present, `~/.cache/lm-studio/models/` | `%USERPROFILE%\.lmstudio\models` when that directory exists, otherwise `%LOCALAPPDATA%\LM Studio\models`. `~\.cache\lm-studio\models` is also scanned when it exists. |
-| llama.cpp | `~/.cache/llm-models/` | `%USERPROFILE%\.cache\llm-models` when that directory exists, otherwise `%LOCALAPPDATA%\llm-models` |
+| llama.cpp | `$LLAMA_CACHE`, or `~/.cache/llama.cpp/` (macOS: also `~/Library/Caches/llama.cpp`); and `~/.cache/llm-models/` | `%LOCALAPPDATA%\llama.cpp`; and `%USERPROFILE%\.cache\llm-models` when that directory exists, otherwise `%LOCALAPPDATA%\llm-models` |
 | llmfit | `~/.cache/llmfit/models/` | `~\.cache\llmfit\models` |
-| Hugging Face MLX | `$HF_HOME/hub` when `HF_HOME` is set, otherwise `~/.cache/huggingface/hub`. Only repos whose folder name contains `mlx` (for example `models--mlx-community--…`) | same |
+| Hugging Face | `$HF_HOME/hub` when `HF_HOME` is set, otherwise `~/.cache/huggingface/hub`. Every `.gguf` file, and MLX repos whose folder name contains `mlx` (for example `models--mlx-community--…`) | same |
 | Ollama, Lemonade, FastFlowLM | API. The path is a placeholder (`ollama:<name>`, `lemonade:<id>`, `fastflowlm:<id>`), not a file | same |
 | LM Studio API | `lmstudio:<id>` for models the API lists that were not already found on disk | same |
 | Custom | `extra_model_dirs` in config | same |
+
+A split model (`…-00001-of-00003.gguf`) is one entry with the size of all its parts. Git LFS pointers, files that are not GGUF, and split models with a missing part are left out, and the status bar says how many. Models are named after their file, so each quant in a folder has its own name.
 
 ---
 

@@ -153,7 +153,7 @@ fn draw_source_tree(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) 
             let show = node.model_indices.len().min(remaining.saturating_sub(1));
             for &mi in node.model_indices.iter().take(show) {
                 let m = &app.models[mi];
-                let serving = app.is_model_served(&m.name);
+                let serving = app.is_model_served(m);
                 let dot = if serving { "● " } else { "  " };
                 let dot_color = if serving { tc.good } else { tc.muted };
 
@@ -261,7 +261,7 @@ fn draw_model_table(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColo
 
             let vision = if m.mmproj.is_some() { " [V]" } else { "" };
 
-            let srv = app.servers.iter().find(|s| s.model_name == m.name);
+            let srv = app.servers.iter().find(|s| s.model.path == m.path);
             let status = match srv {
                 Some(s) if s.ready => format!(":{} ({})", s.port, s.backend.label()),
                 Some(s) => format!(":{} loading…", s.port),
